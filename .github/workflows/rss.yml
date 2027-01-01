@@ -2,7 +2,7 @@ name: Discord Streaming RSS Filtered
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "7 */2 * * *"
   workflow_dispatch:
 
 permissions:
