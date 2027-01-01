@@ -1,150 +1,267 @@
 # -*- coding: utf-8 -*-
-import feedparser
-import requests
+"""RSS -> Discord. Ugyanez a fájl van mind a hét repóban; az eltérés a config.json.
+
+Próbafuttatás küldés és mentés nélkül:  python rss_to_discord.py --dry-run
+"""
+import calendar
+import hashlib
 import json
 import os
-import hashlib
+import re
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, timedelta
+from html import unescape
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-WEBHOOK_URL = os.environ["DISCORD_WEBHOOK"]
+import feedparser
+import requests
 
-RSS_FEEDS = [
-    "https://www.dexerto.com/feed/",
-	"https://dotesports.com/feed",
-	"https://streamerbans.com/rss",
-	"https://www.theverge.com/creators/rss/index.xml",
-	"https://www.polygon.com/rss/index.xml",
-	"https://insider-gaming.com/feed/",
-	"https://gamerant.com/feed/",
-	"https://www.pcgamer.com/rss/",
-	"https://kotaku.com/rss",
-	"https://www.gamesradar.com/rss/",
-
-	"https://twitchtracker.com/blog/rss",
-	"https://sullygnome.com/articles/rss",
-	"https://www.twitchmetrics.net/blog/rss",
-	"https://streamernews.live/rss",
-	"https://blog.twitch.tv/en/feed/",
-	"https://www.streamscheme.com/feed/",
-	"https://nerdordie.com/blog/feed/",
-	"https://www.own3d.tv/blog/feed/",
-	"https://blog.streamlabs.com/rss",
-	"https://golightstream.com/blog/rss",
-
-	"https://www.tubefilter.com/feed/",
-	"https://socialblade.com/blog/feed",
-	"https://blog.youtube/rss.xml",
-	"https://www.youtube.com/creatorinsider/rss",
-	"https://vidiq.com/blog/rss/",
-	"https://blog.hootsuite.com/feed/",
-	"https://later.com/blog/rss/",
-	"https://influencermarketinghub.com/feed/",
-
-	"https://blog.kick.com/rss",
-	"https://streamernews.live/rss",
-	"https://www.dexerto.com/feed/",
-	"https://dotesports.com/feed",
-	"https://afkgaming.com/rss",
-
-	"https://esportsinsider.com/feed",
-	"https://www.esports.net/feed/",
-	"https://upcomer.com/feed/",
-	"https://ggrecon.com/feed/",
-	"https://www.theloadout.com/feed",
-	"https://win.gg/feed/",
-	"https://siege.gg/rss",
-
-	"https://passionfru.it/feed/",
-	"https://thepublishpress.com/feed/",
-	"https://signalfire.com/blog/feed/",
-	"https://www.morningbrew.com/creator-economy/rss",
-	"https://influencermarketinghub.com/feed/",
-	"https://www.businessinsider.com/rss",
-	"https://www.forbes.com/creators/feed/",
-
-	"https://blog.twitch.tv/en/feed/",
-	"https://blog.youtube/rss.xml",
-	"https://blog.kick.com/rss",
-	"https://obsproject.com/blog/rss",
-	"https://blog.streamlabs.com/rss",
-	"https://discord.com/blog/rss",
-
-	"https://esport1.hu/rss",
-	"https://www.gamestar.hu/rss",
-	"https://www.pcguru.hu/rss",
-	"https://hu.ign.com/rss",
-	"https://refresher.hu/rss"
-
-]
-
-INCLUDE_KEYWORDS = [k.lower() for k in [
-    "Twitch","Youtube","Kik"
-]]
-
-EXCLUDE_KEYWORDS = [k.lower() for k in [
-    "rumor", "leak", "unconfirmed",
-    "giveaway", "free skins",
-    "sale", "discount",
-    "top 10", "best of",
-    "opinion", "editorial","ban","esport","YouTuber"
-]]
-
+CONFIG_FILE = "config.json"
 POSTED_FILE = "posted.json"
 
+KEEP_DAYS = 30            # ennyi napig emlékszünk egy hírre, miután eltűnt a forrásból
+REFRESH_DAYS = 7          # ilyen gyakran frissül egy még látható hír dátuma
+MAX_AGE_HOURS = 48        # ennél régebbi hírt nem küldünk
+NEW_FEED_LIMIT = 5        # új forrásból (és az átálláskor) legfeljebb ennyi hír mehet ki
+UNDATED_LIMIT = 5         # dátum nélküli hírekből csak a lista eleje számít
+FETCH_TIMEOUT = (10, 20)
+FETCH_WORKERS = 12
+SEND_ATTEMPTS = 5
+USER_AGENT = "Mozilla/5.0 (compatible; rss-to-discord/2.0)"
 
-def is_relevant(entry):
-    text = (
-        entry.get("title", "") +
-        " " +
-        entry.get("summary", "")
-    ).lower()
-
-    if not any(keyword in text for keyword in INCLUDE_KEYWORDS):
-        return False
-
-    if any(keyword in text for keyword in EXCLUDE_KEYWORDS):
-        return False
-
-    return True
-
-
-def entry_id(entry):
-    base = entry.get("id") or entry.get("link") or entry.get("title", "")
-    return hashlib.sha256(base.encode("utf-8")).hexdigest()
+# Gyakori magyar ragok és angol többes szám: "Steamre", "Nintendóval", "leaks".
+SUFFIX = (
+    r"(?:['’]?s|-?(?:ban|ben|ba|be|nak|nek|val|vel|ra|re|on|en|ön|ról|ről|ból|ből|"
+    r"tól|től|hoz|hez|höz|nál|nél|ig|ért|ot|et|öt|ok|ek|ök|os|es|ös|t|k|n))?"
+)
 
 
-posted = set()
-if os.path.exists(POSTED_FILE):
+class DiscordError(Exception):
+    """Olyan hiba, ami után nincs értelme több üzenetet küldeni."""
+
+
+# ---------- kulcsszavak ----------
+
+def build_pattern(words, flags=0):
+    if not words:
+        return None
+    alternatives = "|".join(re.escape(w) for w in sorted(set(words), key=len, reverse=True))
+    return re.compile(rf"(?<!\w)(?:{alternatives}){SUFFIX}(?!\w)", flags)
+
+
+def build_filter(config):
+    include = build_pattern(config.get("include"), re.IGNORECASE)
+    include_case = build_pattern(config.get("include_case_sensitive"))
+    exclude = build_pattern(config.get("exclude"), re.IGNORECASE)
+
+    def is_relevant(text):
+        wanted = [p for p in (include, include_case) if p]
+        if wanted and not any(p.search(text) for p in wanted):
+            return False
+        return not (exclude and exclude.search(text))
+
+    return is_relevant
+
+
+def plain_text(value):
+    """HTML nélküli szöveg, hogy a linkek és képcímek ne számítsanak találatnak."""
+    return " ".join(unescape(re.sub(r"<[^>]+>", " ", value or "")).split())
+
+
+# ---------- azonosítók ----------
+
+def short_hash(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
+def normalize_link(link):
+    parts = urlsplit(link)
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+             if not k.lower().startswith("utm_")]
+    return urlunsplit((parts.scheme, parts.netloc.lower(), parts.path, urlencode(query), ""))
+
+
+def entry_keys(entry):
+    """Az első az új kulcs, a többi a régi posted.json kulcsaival egyezik."""
+    link = entry["link"]
+    return [short_hash(normalize_link(link)), short_hash(link),
+            short_hash(entry.get("id") or link)]
+
+
+# ---------- tároló ----------
+
+def load_state(today):
+    """Visszaadja: (hír -> utolsó dátum, ismert források, átállás-e)."""
+    if not os.path.exists(POSTED_FILE):
+        return {}, set(), True
+    # Sérült fájlnál szándékosan leállunk: üres listával minden hír újra kimenne.
+    with open(POSTED_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, list):  # régi formátum: linkek vagy sha256 azonosítók
+        items = {(x[:16] if re.fullmatch(r"[0-9a-f]{64}", x) else short_hash(x)): today
+                 for x in data}
+        return items, set(), True
+    return data["items"], set(data["feeds"]), False
+
+
+def save_state(items, feeds, today):
+    oldest = (date.fromisoformat(today) - timedelta(days=KEEP_DAYS)).isoformat()
+    data = {"feeds": sorted(feeds),
+            "items": {k: v for k, v in sorted(items.items()) if v >= oldest}}
+    temp = POSTED_FILE + ".tmp"
+    with open(temp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, indent=0)
+        f.write("\n")
+    os.replace(temp, POSTED_FILE)
+
+
+# ---------- források ----------
+
+def fetch(url):
+    """Egy forrás hibája nem állíthatja le a többit."""
     try:
-        with open(POSTED_FILE, "r", encoding="utf-8") as f:
-            posted = set(json.load(f))
-    except Exception:
-        posted = set()
+        response = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=FETCH_TIMEOUT)
+        response.raise_for_status()
+        entries = feedparser.parse(response.content, response_headers={
+            "content-type": response.headers.get("content-type", ""),
+            "content-location": response.url}).entries
+        return url, entries, None if entries else "nincs benne hír"
+    except Exception as error:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        return url, [], f"HTTP {status}" if status else type(error).__name__
 
-new_posts = []
 
-for feed_url in RSS_FEEDS:
-    feed = feedparser.parse(feed_url)
+def published_at(entry):
+    stamp = entry.get("published_parsed") or entry.get("updated_parsed")
+    return calendar.timegm(stamp) if stamp else None
 
-    for entry in feed.entries[:5]:
-        if not is_relevant(entry):
+
+def collect(results, items, known_feeds, migrating, is_relevant, per_feed, now, today):
+    """Kiválogatja a küldendő híreket; a már ismerteket frissíti a tárolóban."""
+    refresh_before = (date.fromisoformat(today) - timedelta(days=REFRESH_DAYS)).isoformat()
+    candidates, queued = [], set()
+    for url, entries, _ in results:
+        new_feed = migrating or url not in known_feeds
+        for position, entry in enumerate(entries):
+            link, title = entry.get("link"), plain_text(entry.get("title"))
+            if not link or not title:
+                continue
+            keys = entry_keys(entry)
+            last_seen = max((items[k] for k in keys if k in items), default=None)
+            if last_seen:
+                if last_seen < refresh_before or keys[0] not in items:
+                    items[keys[0]] = today
+                continue
+            stamp = published_at(entry)
+            if stamp is not None and now - stamp > MAX_AGE_HOURS * 3600:
+                continue  # már csak öregszik, tárolni sem kell
+            if (stamp is None and position >= UNDATED_LIMIT) or \
+                    (new_feed and position >= NEW_FEED_LIMIT):
+                items[keys[0]] = today  # csendben megjegyezzük, nem küldjük
+                continue
+            if position >= per_feed or keys[0] in queued:
+                continue
+            if not is_relevant(f"{title} {plain_text(entry.get('summary'))}"):
+                continue
+            queued.add(keys[0])
+            candidates.append({"key": keys[0], "title": title, "link": link,
+                               "time": min(stamp or now, now)})
+    return candidates
+
+
+# ---------- Discord ----------
+
+def send(session, webhook, post):
+    """True, ha a Discord elfogadta; False, ha ezt az egy üzenetet utasította el."""
+    title = post["title"] if len(post["title"]) <= 300 else post["title"][:299] + "…"
+    data = {"content": f"🎮 **{title}**\n{post['link']}", "allowed_mentions": {"parse": []}}
+    for attempt in range(SEND_ATTEMPTS):
+        try:
+            response = session.post(webhook, json=data, timeout=20)
+        except requests.RequestException as error:
+            # A hiba szövegét nem írjuk ki, mert benne lehet a webhook címe.
+            print(f"  Discord hálózati hiba: {type(error).__name__}")
+            time.sleep(2 ** attempt)
             continue
-
-        eid = entry_id(entry)
-        if eid in posted:
+        if response.status_code == 429:
+            try:
+                wait = float(response.json().get("retry_after", 5))
+            except ValueError:
+                wait = float(response.headers.get("Retry-After", 5))
+            if wait > 120:
+                raise DiscordError(f"túl hosszú korlátozás ({wait:.0f} mp)")
+            time.sleep(wait + 0.5)
             continue
+        if response.status_code in (401, 403, 404):
+            raise DiscordError(f"a webhook nem használható (HTTP {response.status_code})")
+        if response.status_code >= 500:
+            time.sleep(2 ** attempt)
+            continue
+        if not response.ok:
+            print(f"  Elutasított üzenet (HTTP {response.status_code}): {post['link']}")
+            return False
+        if response.headers.get("X-RateLimit-Remaining") == "0":
+            time.sleep(min(float(response.headers.get("X-RateLimit-Reset-After", 1)), 60))
+        return True
+    raise DiscordError("többszöri próbálkozás után sem sikerült küldeni")
 
-        new_posts.append({
-            "title": entry.title,
-            "link": entry.link
-        })
 
-        posted.add(eid)
+# ---------- futás ----------
 
-for post in new_posts:
-    data = {
-        "content": f"🎮 **{post['title']}**\n{post['link']}"
-    }
-    requests.post(WEBHOOK_URL, json=data)
+def main():
+    dry_run = "--dry-run" in sys.argv
+    webhook = None if dry_run else os.environ["DISCORD_WEBHOOK"]
+    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+        config = json.load(f)
 
-with open(POSTED_FILE, "w") as f:
-    json.dump(list(posted), f)
+    now, today = time.time(), date.today().isoformat()
+    items, known_feeds, migrating = load_state(today)
+    feeds = list(dict.fromkeys(config["feeds"]))
+
+    with ThreadPoolExecutor(FETCH_WORKERS) as pool:
+        results = list(pool.map(fetch, feeds))
+    failed = [(url, error) for url, _, error in results if error]
+    for url, error in failed:
+        print(f"Nem elérhető forrás: {url} ({error})")
+
+    candidates = collect(results, items, known_feeds, migrating, build_filter(config),
+                         config["max_per_feed"], now, today)
+    # Ha túl sok a hír, a legfrissebbek mennek ki; a többi a következő futásra marad.
+    candidates.sort(key=lambda p: p["time"], reverse=True)
+    posts = sorted(candidates[:config["max_per_run"]], key=lambda p: p["time"])
+    print(f"Források: {len(feeds) - len(failed)}/{len(feeds)} | új hír: {len(candidates)} | "
+          f"most kimegy: {len(posts)}")
+
+    if dry_run:
+        for post in posts:
+            print(f"  {post['title']}\n    {post['link']}")
+        return 0
+
+    # Csak a sikeresen elért forrás számít ismertnek.
+    known_feeds = (known_feeds | {u for u, _, e in results if not e}) & set(feeds)
+    sent, problem = 0, None
+    try:
+        with requests.Session() as session:
+            for post in posts:
+                accepted = send(session, webhook, post)
+                items[post["key"]] = today
+                sent += accepted
+    except DiscordError as error:
+        problem = str(error)
+    finally:
+        save_state(items, known_feeds, today)
+
+    print(f"Elküldve: {sent}/{len(posts)}")
+    if problem:
+        print(f"::error::Discord: {problem}")
+        return 1
+    if len(failed) == len(feeds):
+        print("::error::Egyik forrás sem volt elérhető")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
