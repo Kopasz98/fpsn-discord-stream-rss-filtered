@@ -29,7 +29,10 @@ UNDATED_LIMIT = 5         # dátum nélküli hírekből csak a lista eleje szám
 FETCH_TIMEOUT = (10, 20)
 FETCH_WORKERS = 12
 SEND_ATTEMPTS = 5
-USER_AGENT = "Mozilla/5.0 (compatible; rss-to-discord/2.0)"
+# Van oldal, amelyik csak az egyik azonosítót engedi be, ezért tiltáskor a másikkal is próbáljuk.
+USER_AGENTS = (feedparser.USER_AGENT, "Mozilla/5.0 (compatible; rss-to-discord/2.0)")
+ACCEPT = ("application/atom+xml,application/rdf+xml,application/rss+xml,"
+          "application/xml;q=0.9,text/xml;q=0.2,*/*;q=0.1")
 
 # Gyakori magyar ragok és angol többes szám: "Steamre", "Nintendóval", "leaks".
 SUFFIX = (
@@ -122,7 +125,11 @@ def save_state(items, feeds, today):
 def fetch(url):
     """Egy forrás hibája nem állíthatja le a többit."""
     try:
-        response = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=FETCH_TIMEOUT)
+        for agent in USER_AGENTS:
+            response = requests.get(url, headers={"User-Agent": agent, "Accept": ACCEPT},
+                                    timeout=FETCH_TIMEOUT)
+            if response.status_code not in (401, 403, 406, 429):
+                break
         response.raise_for_status()
         entries = feedparser.parse(response.content, response_headers={
             "content-type": response.headers.get("content-type", ""),
